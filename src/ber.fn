@@ -1,0 +1,51 @@
+package ldap
+
+import octets
+
+// Puts a tag and a length before some bytes.
+fn wrapped(tag u64, content octets.Octets) octets.Octets {
+    var out = octets.New()
+    out.Push(tag)
+    const size = u64.From(content.Len())
+    if size < 128 {
+        out.Push(size)
+    } else {
+        const width = widthOf(size)
+        out.Push(128 + u64.From(width))
+        out.PushBig(size, width)
+    }
+    out.Add(content)
+    out
+}
+
+fn widthOf(value u64) usize {
+    var out usize = 1
+    var rest = value >> 8
+    while rest > 0 {
+        out += 1
+        rest = rest >> 8
+    }
+    out
+}
+
+fn wrappedText(tag u64, value String) octets.Octets {
+    wrapped(tag, octets.FromText(value))
+}
+
+// Writes a whole number that is not below zero.
+fn wrappedNumber(tag u64, value u64) octets.Octets {
+    var content = octets.New()
+    var width = widthOf(value)
+    // The highest bit is the sign.
+    if (value >> ((u64.From(width) - 1) * 8)) > 127 {
+        content.Push(0)
+    }
+    content.PushBig(value, width)
+    wrapped(tag, content)
+}
+
+fn wrappedFlag(value bool) octets.Octets {
+    var content = octets.New()
+    content.Push(255 if value else 0)
+    wrapped(1, content)
+}

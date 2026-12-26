@@ -1,0 +1,343 @@
+package ldap
+
+import octets
+import std.text
+
+// Marks the signs of a value that mean something in a filter, so that words
+// from outside cannot change what is searched. Do this with every value that
+// is put into a filter.
+fn Escape(value String) String {
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 0 || code == 40 || code == 41 || code == 42 || code == 92 {
+            addMark(&out, code)
+        } else {
+            out.Push(code)
+        }
+        at += 1
+    }
+    textOf(out)
+}
+
+// Marks the signs of a value that mean something in the name of an entry.
+fn EscapeName(value String) String {
+    const data = octets.FromText(value)
+    const signs = octets.FromText("\"+,;<>\\=")
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        const isEdge = at == 0 || at + 1 == data.Len()
+        const isOdd = code < 32 || (isEdge && code == 32) ||
+            (at == 0 && code == 35)
+        if isOdd || signs.Find(code, 0).IsSome() {
+            addMark(&out, code)
+        } else {
+            out.Push(code)
+        }
+        at += 1
+    }
+    textOf(out)
+}
+
+fn addMark(&into octets.Octets, code u64) void {
+    var one = octets.New()
+    one.Push(code)
+    into.AddText("\\" + one.Hex())
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return ""
+    }
+    out
+}
+
+struct parser {
+    data octets.Octets
+    at usize
+
+    fn sign(self) u64 {
+        if self.at >= self.data.Len() return 0
+        self.data.At(self.at)
+    }
+
+    fn passes(&self, code u64) bool {
+        if self.sign() != code return false
+        self.at += 1
+        true
+    }
+
+    // Reads a filter in its brackets.
+    fn filter(&self, depth usize) Option<octets.Octets> {
+        if depth > 64 || !self.passes(40) return .None
+        const inside = self.inside(depth) else {
+            return .None
+        }
+        if !self.passes(41) return .None
+        .Some(inside)
+    }
+
+    fn inside(&self, depth usize) Option<octets.Octets> {
+        if self.passes(38) return self.list(0xA0, depth)
+        if self.passes(124) return self.list(0xA1, depth)
+        if self.passes(33) {
+            const one = self.filter(depth + 1) else {
+                return .None
+            }
+            return .Some(wrapped(0xA2, one))
+        }
+        self.item()
+    }
+
+    fn list(&self, tag u64, depth usize) Option<octets.Octets> {
+        var out = octets.New()
+        while self.sign() == 40 {
+            const one = self.filter(depth + 1) else {
+                return .None
+            }
+            out.Add(one)
+        }
+        .Some(wrapped(tag, out))
+    }
+
+    // Reads a test of an attribute, up to the bracket.
+    fn item(&self) Option<octets.Octets> {
+        const start = self.at
+        const end = self.data.Find(41, start) else {
+            return .None
+        }
+        const middle = self.data.Find(61, start) else {
+            return .None
+        }
+        if middle >= end || middle == start return .None
+        self.at = end
+        const value = self.data.Part(middle + 1, end)
+        const before = self.data.At(middle - 1)
+        const tag = tagOf(before)
+        if tag == 0xA3 {
+            return equality(self.data.Part(start, middle), value)
+        }
+        const name = self.data.Part(start, middle - 1)
+        if tag == 0xA9 return extended(name, value)
+        compared(tag, name, value)
+    }
+}
+
+// Tells the kind of a test by the sign before the equals sign.
+fn tagOf(sign u64) u64 {
+    if sign == 62 return 0xA5
+    if sign == 60 return 0xA6
+    if sign == 126 return 0xA8
+    if sign == 58 return 0xA9
+    0xA3
+}
+
+fn compared(
+    tag u64,
+    name octets.Octets,
+    value octets.Octets
+) Option<octets.Octets> {
+    if !isAttribute(name) return .None
+    const plain = unmarked(value) else {
+        return .None
+    }
+    var out = wrapped(4, name)
+    out.Add(wrapped(4, plain))
+    .Some(wrapped(tag, out))
+}
+
+fn isAttribute(name octets.Octets) bool {
+    var at usize = 0
+    while at < name.Len() {
+        const code = name.At(at)
+        const isLetter = (code | 32) >= 97 && (code | 32) <= 122
+        const isDigit = code >= 48 && code <= 57
+        const isOther = code == 45 || code == 46 || code == 59 || code == 95
+        if !isLetter && !isDigit && !isOther return false
+        at += 1
+    }
+    at > 0
+}
+
+// Reads the bytes of a value, whose signs are marked with a stroke and two
+// digits.
+fn unmarked(value octets.Octets) Option<octets.Octets> {
+    var out = octets.New()
+    var at usize = 0
+    while at < value.Len() {
+        const code = value.At(at)
+        if code == 40 || code == 42 || code == 0 return .None
+        if code != 92 {
+            out.Push(code)
+            at += 1
+            continue
+        }
+        if at + 3 > value.Len() return .None
+        const digits = textOf(value.Part(at + 1, at + 3))
+        const byte = octets.FromHex(digits) else {
+            return .None
+        }
+        out.Add(byte)
+        at += 3
+    }
+    .Some(out)
+}
+
+// Reads a test for a value, for any value, or for parts of one.
+fn equality(
+    name octets.Octets,
+    value octets.Octets
+) Option<octets.Octets> {
+    if value.Find(42, 0).IsNone() return compared(0xA3, name, value)
+    if !isAttribute(name) return .None
+    if value.Len() == 1 return .Some(wrapped(0x87, name))
+    const parts = partsOf(value) else {
+        return .None
+    }
+    var out = wrapped(4, name)
+    out.Add(wrapped(0x30, parts))
+    .Some(wrapped(0xA4, out))
+}
+
+fn partsOf(value octets.Octets) Option<octets.Octets> {
+    var out = octets.New()
+    var start usize = 0
+    while start <= value.Len() {
+        const end = starOr(value, start)
+        const plain = unmarked(value.Part(start, end)) else {
+            return .None
+        }
+        const isEdge = start == 0 || end == value.Len()
+        // Nothing before the first star or after the last one is fine, but
+        // two stars in a row are not.
+        if plain.IsEmpty() && !isEdge return .None
+        if !plain.IsEmpty() {
+            out.Add(wrapped(placeTag(start, end, value.Len()), plain))
+        }
+        start = end + 1
+    }
+    if out.IsEmpty() return .None
+    .Some(out)
+}
+
+fn placeTag(start usize, end usize, size usize) u64 {
+    if start == 0 return 0x80
+    if end == size return 0x82
+    0x81
+}
+
+fn starOr(value octets.Octets, start usize) usize {
+    const end = value.Find(42, start) else {
+        return value.Len()
+    }
+    end
+}
+
+// The parts before the equals sign of a test with a rule.
+struct rules {
+    type octets.Octets
+    rule octets.Octets
+    // Tells that the names of the entries above count too.
+    isDeep bool
+
+    fn isFine(self) bool {
+        if self.type.IsEmpty() && self.rule.IsEmpty() return false
+        (self.type.IsEmpty() || isAttribute(self.type)) &&
+            (self.rule.IsEmpty() || isAttribute(self.rule))
+    }
+}
+
+fn rulesOf(name octets.Octets) rules {
+    const words = textOf(name) + ":"
+    const size = text.ByteLen(words)
+    const place = text.Find(textOf(small(octets.FromText(words))), ":dn:")
+    const at = place else {
+        return named(cut(words, 0, size - 1), false)
+    }
+    // The colon behind `:dn` is there once more when a rule follows.
+    const rest = cut(words, at + 3, size)
+    named(cut(words, 0, at) + cut(rest, 0, text.ByteLen(rest) - 1), true)
+}
+
+fn named(words String, isDeep bool) rules {
+    const parts = octets.FromText(words)
+    const at = parts.Find(58, 0) else {
+        return rules {
+            type = parts.Copy()
+            rule = octets.New()
+            isDeep = isDeep
+        }
+    }
+    // A colon with nothing behind it is a mistake, which a sign that no name
+    // has makes known.
+    var rule = parts.Part(at + 1, parts.Len())
+    if rule.IsEmpty() {
+        rule.Push(58)
+    }
+    rules { type = parts.Part(0, at) rule = rule isDeep = isDeep }
+}
+
+// Reads a test with a rule of its own: `name:dn:rule:=value`, of which the
+// name or the rule may be missing.
+fn extended(
+    name octets.Octets,
+    value octets.Octets
+) Option<octets.Octets> {
+    const plain = unmarked(value) else {
+        return .None
+    }
+    const known = rulesOf(name)
+    if !known.isFine() return .None
+    var out = octets.New()
+    if !known.rule.IsEmpty() {
+        out.Add(wrapped(0x81, known.rule))
+    }
+    if !known.type.IsEmpty() {
+        out.Add(wrapped(0x82, known.type))
+    }
+    out.Add(wrapped(0x83, plain))
+    if known.isDeep {
+        out.PushBig(0x8401FF, 3)
+    }
+    .Some(wrapped(0xA9, out))
+}
+
+fn cut(words String, start u64, end u64) String {
+    const out = text.Slice(words, start, end) else {
+        return ""
+    }
+    out
+}
+
+fn small(data octets.Octets) octets.Octets {
+    var out = data.Copy()
+    var at usize = 0
+    while at < out.Len() {
+        const code = out.At(at)
+        if code >= 65 && code <= 90 {
+            out.Set(at, code + 32)
+        }
+        at += 1
+    }
+    out
+}
+
+// Turns a filter in the form of RFC 4515 into the bytes of the protocol, or
+// nothing when it makes no sense.
+fn readFilter(words String) Option<octets.Octets> {
+    var from = parser { data = octets.FromText(words) at = 0 }
+    const out = from.filter(0) else {
+        return .None
+    }
+    if from.at != from.data.Len() return .None
+    .Some(out)
+}
+
+// Tells whether a filter can be read.
+fn IsFilter(words String) bool {
+    readFilter(words).IsSome()
+}

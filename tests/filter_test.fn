@@ -1,0 +1,73 @@
+package ldap
+
+import octets
+import std.fs
+
+fn hexOf(words String) String {
+    const data = readFilter(words) else {
+        return "none"
+    }
+    data.Hex()
+}
+
+fn checkLine(line octets.Octets) void {
+    const middle = line.Find(9, 0) else {
+        panic("a line without a tab")
+    }
+    const words = textOf(line.Part(0, middle))
+    const wanted = textOf(line.Part(middle + 1, line.Len()))
+    const got = hexOf(words)
+    if got != wanted {
+        panic(words + " gives " + got + " and not " + wanted)
+    }
+}
+
+test "filters become the bytes of the protocol" {
+    const content = fs.ReadTextSync("testdata/filters.txt", 4194304) else {
+        panic("cannot read the filters")
+    }
+    const data = octets.FromText(content)
+    var start usize = 0
+    var seen = 0
+    while start < data.Len() {
+        const end = data.Find(10, start) else {
+            panic("a line without an end")
+        }
+        checkLine(data.Part(start, end))
+        start = end + 1
+        seen += 1
+    }
+    expect(seen == 222)
+}
+
+test "filters that make no sense are refused" {
+    const bad = [
+        "", "cn=ann", "(cn=ann", "(cn=ann))", "(cn)", "(=ann)", "(&(cn=a)b)",
+        "(!)", "(!(a=b)(c=d))", "(cn=a**b)", "(cn=**)", "(cn=\\2)",
+        "(cn=\\zz)", "(cn=a(b)", "(c n=a)", "(:=a)", "(cn:dn:a:b:=c)",
+        "(cn>=a*)", "(>=a)", "(cn::=a)", "(cn=a)(cn=b)"
+    ]
+    for words in bad {
+        if IsFilter(words) {
+            panic(words + " is taken")
+        }
+    }
+    // Filters without tests are always true or false, after RFC 4526.
+    expect(hexOf("(&)") == "a000" && hexOf("(|)") == "a100")
+    var deep = "(cn=a)"
+    var left = 100
+    while left > 0 {
+        deep = "(!" + deep + ")"
+        left -= 1
+    }
+    expect(!IsFilter(deep))
+}
+
+test "values from outside cannot change a filter" {
+    expect(Escape("*)(uid=*") == "\\2a\\29\\28uid=\\2a")
+    expect(Escape("C:\\x") == "C:\\5cx" && Escape("Zoë") == "Zoë")
+    expect(IsFilter("(cn=" + Escape("a)(*\\") + ")"))
+    expect(EscapeName("Smith, John") == "Smith\\2c John")
+    expect(EscapeName(" #a#=b ") == "\\20#a#\\3db\\20")
+    expect(EscapeName("#a") == "\\23a" && EscapeName("ann") == "ann")
+}

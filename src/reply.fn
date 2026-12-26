@@ -1,0 +1,199 @@
+package ldap
+
+import asn1
+import octets
+import std.concurrent
+import std.format
+import std.text
+import vec
+
+// Why a server refuses.
+@concurrent.Transferable()
+struct Refusal {
+    // Holds the number of RFC 4511, such as 32 when there is no such entry
+    // and 49 when the name or the password is wrong.
+    Code u64
+    // Holds what the server says about it. It may be nothing.
+    Text String
+    // Holds the nearest entry that is there, or nothing.
+    Nearest String
+    // Holds the addresses of other servers that know more.
+    Elsewhere vec.Vec<String>
+
+    // Returns the refusal in words.
+    fn Reason(self) String {
+        const start = codeWords(self.Code)
+        if text.IsEmpty(self.Text) return start
+        start + ": " + self.Text
+    }
+}
+
+fn codeWords(code u64) String {
+    const codes [22]u64 = [
+        1, 2, 3, 4, 7, 8, 10, 11, 16, 17, 19, 20, 32, 34, 48, 49,
+        50, 53, 65, 66, 67, 68
+    ]
+    const words = [
+        "the server failed", "the server does not understand",
+        "it took too long", "there are more entries than allowed",
+        "the server does not know this login",
+        "the server wants a safer login", "another server knows this",
+        "a limit of the server is reached", "there is no such attribute",
+        "the attribute is not known", "the value is not allowed",
+        "the value is there already", "there is no such entry",
+        "the name of the entry is wrong", "this login is not allowed",
+        "the name or the password is wrong", "this is not permitted",
+        "the server does not want to do this",
+        "the entry would not fit its classes", "there are entries below it",
+        "the name of the entry cannot change so", "the entry is there already"
+    ]
+    for index, known in codes {
+        if known == code return text.Copy(words[index])
+    }
+    "the server refuses with code " + format.U64(code)
+}
+
+// One message of a server.
+struct answer {
+    id u64
+    // Holds the tag of what it is.
+    tag u64
+    body octets.Octets
+    // Holds where the next page starts, or nothing after the last one.
+    cookie octets.Octets
+}
+
+fn readAnswer(data octets.Octets) Option<answer> {
+    const all = asn1.ParseBER(data) else {
+        return .None
+    }
+    const root = all.Root()
+    const first = all.Item(root, 0) else {
+        return .None
+    }
+    const second = all.Item(root, 1) else {
+        return .None
+    }
+    const id = all.AsInteger(first) else {
+        return .None
+    }
+    const plain = u64.From(id) else {
+        return .None
+    }
+    const body = all.Raw(second)
+    .Some(answer {
+        id = plain
+        tag = body.At(0)
+        body = body
+        cookie = cookieIn(all)
+    })
+}
+
+fn cookieIn(all asn1.Document) octets.Octets {
+    const controls = all.Tagged(all.Root(), 0) else {
+        return octets.New()
+    }
+    var out = octets.New()
+    all.Each(controls, fn(one asn1.Node) void capture(&out, all) {
+        const last = all.Len(one)
+        if last < 2 || !isPaging(all, one) return
+        const value = all.Item(one, last - 1) else {
+            return
+        }
+        out = cookieOf(all.Content(value))
+    })
+    out
+}
+
+fn isPaging(all asn1.Document, control asn1.Node) bool {
+    const name = all.Item(control, 0) else {
+        return false
+    }
+    textOf(all.Content(name)) == "1.2.840.113556.1.4.319"
+}
+
+fn cookieOf(data octets.Octets) octets.Octets {
+    const all = asn1.ParseBER(data) else {
+        return octets.New()
+    }
+    const cookie = all.Item(all.Root(), 1) else {
+        return octets.New()
+    }
+    all.Content(cookie)
+}
+
+// Reads the result that ends most answers.
+fn readResult(body octets.Octets) Option<Refusal> {
+    const all = asn1.ParseBER(body) else {
+        return .None
+    }
+    const root = all.Root()
+    const first = all.Item(root, 0) else {
+        return .None
+    }
+    const second = all.Item(root, 1) else {
+        return .None
+    }
+    const third = all.Item(root, 2) else {
+        return .None
+    }
+    const content = all.Content(first)
+    if content.IsEmpty() || content.Len() > 4 return .None
+    .Some(Refusal {
+        Code = content.Big(0, content.Len())
+        Text = textOf(all.Content(third))
+        Nearest = textOf(all.Content(second))
+        Elsewhere = placesIn(all)
+    })
+}
+
+fn placesIn(all asn1.Document) vec.Vec<String> {
+    var out = vec.New<String>()
+    const list = all.Tagged(all.Root(), 3) else {
+        return out
+    }
+    all.Each(list, fn(one asn1.Node) void capture(&out, all) {
+        out.Push(textOf(all.Content(one)))
+    })
+    out
+}
+
+fn readEntry(body octets.Octets) Option<Entry> {
+    const all = asn1.ParseBER(body) else {
+        return .None
+    }
+    const name = all.Item(all.Root(), 0) else {
+        return .None
+    }
+    const list = all.Item(all.Root(), 1) else {
+        return .None
+    }
+    var attributes = vec.New<Attribute>()
+    all.Each(list, fn(one asn1.Node) void capture(&attributes, all) {
+        attributes.Push(attributeIn(all, one))
+    })
+    .Some(Entry {
+        Name = textOf(all.Content(name))
+        Attributes = attributes
+    })
+}
+
+fn attributeIn(all asn1.Document, node asn1.Node) Attribute {
+    var values = vec.New<octets.Octets>()
+    var name = ""
+    const first = all.Item(node, 0)
+    const second = all.Item(node, 1)
+    if first.IsSome() && second.IsSome() {
+        const label = first else {
+            return Attribute { Name = name Values = values }
+        }
+        const list = second else {
+            return Attribute { Name = name Values = values }
+        }
+        name = textOf(all.Content(label))
+        all.Each(list, fn(one asn1.Node) void capture(&values, all) {
+            values.Push(all.Content(one))
+        })
+    }
+    Attribute { Name = name Values = values }
+}

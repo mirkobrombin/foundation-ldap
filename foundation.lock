@@ -1,0 +1,27 @@
+format foundation.lock/v1
+root ldap 0.1.0
+target linux
+package asn1 0.1.0 sha256:0d93778b97094704814de7af1cffcdd9771445fdbb87703e757d0ac33e3591cf registry foundation
+package datetime 0.1.0 sha256:68c7e354430ac52f1e4632cbb7c4bcabe102d72b40c1ff8be54fb95935bdee94 registry foundation
+package fakeserver 0.1.1 sha256:2d61199ddc217e5f16325146b7ae3ef12f2ac5fe34f84c05acb0c94779c8a11b registry foundation
+package octets 0.1.4 sha256:45ac0e30ee16dd4fe8aff26b29251085e031399546c983c664f18a8d35bd2073 registry foundation
+package stream 0.1.5 sha256:ec7c9e3d2b6097b9756c113b93951b1e43316fb926515a652c96a26d9100653f registry foundation
+package tls 0.1.0 sha256:5dbdf9d5e87083e96e543a604826eb642974df8af881ac3ad29118c5a50aaecb registry foundation
+package vec 0.1.3 sha256:b6a526821706771e865f4e45cd5e50c9e7b7e1ea757f58741f7233b5cd1fd30c registry foundation
+edge asn1 datetime
+edge asn1 octets
+edge asn1 vec
+edge fakeserver octets
+edge fakeserver stream
+edge fakeserver tls
+edge fakeserver vec
+edge ldap asn1
+edge ldap fakeserver
+edge ldap octets
+edge ldap stream
+edge ldap tls
+edge ldap vec
+edge stream octets
+edge stream tls
+edge tls octets
+edge tls vec

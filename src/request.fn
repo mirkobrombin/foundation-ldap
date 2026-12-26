@@ -1,0 +1,212 @@
+package ldap
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// Tells how deep to search.
+enum Scope {
+    // Only the entry itself.
+    Itself
+    // The entries right below it.
+    Children
+    // The entry and everything below it.
+    Below
+}
+
+// What to search.
+@concurrent.Transferable()
+struct Query {
+    // Holds the name of the entry where the search starts.
+    Base String
+    // Tells how deep to search.
+    Scope Scope
+    // Holds which entries are wanted, as in `(&(uid=ann)(mail=*))`. Use
+    // `Escape` for values from outside.
+    Filter String
+    // Holds the names of the wanted attributes. Without any all come, except
+    // those that the server keeps for itself, which `+` asks for.
+    Attributes vec.Vec<String>
+    // Holds how many entries are wanted at most, or zero for all of them.
+    Most u64
+    // Holds how many entries come at a time, or zero to ask for all at once.
+    // Many servers give no more than 1000 otherwise.
+    Page u64
+}
+
+// Asks for all entries below a name that pass a filter, 500 at a time.
+fn Below(base String, filter String) Query {
+    Query {
+        Base = text.Copy(base)
+        Scope = .Below
+        Filter = text.Copy(filter)
+        Attributes = vec.New<String>()
+        Most = 0
+        Page = 500
+    }
+}
+
+// Asks for one entry by its name.
+fn Only(name String) Query {
+    var out = Below(name, "(objectClass=*)")
+    out.Scope = .Itself
+    out.Page = 0
+    out
+}
+
+fn scopeCode(scope Scope) u64 {
+    match scope {
+        Itself: 0
+        Children: 1
+        Below: 2
+    }
+}
+
+fn writeQuery(query Query, filter octets.Octets) octets.Octets {
+    var out = wrappedText(4, query.Base)
+    out.Add(wrappedNumber(10, scopeCode(query.Scope)))
+    // Other names for an entry are not followed.
+    out.Add(wrappedNumber(10, 0))
+    out.Add(wrappedNumber(2, query.Most))
+    out.Add(wrappedNumber(2, 0))
+    out.Add(wrappedFlag(false))
+    out.Add(filter)
+    var names = octets.New()
+    query.Attributes.Each(fn(at usize, one String) void capture(&names) {
+        names.Add(wrappedText(4, one))
+    })
+    out.Add(wrapped(0x30, names))
+    wrapped(0x63, out)
+}
+
+// Asks the server to send some entries and then wait, after RFC 2696.
+fn pageControl(size u64, cookie octets.Octets) octets.Octets {
+    var value = wrappedNumber(2, size)
+    value.Add(wrapped(4, cookie))
+    var control = wrappedText(4, "1.2.840.113556.1.4.319")
+    control.Add(wrapped(4, wrapped(0x30, value)))
+    wrapped(0xA0, wrapped(0x30, control))
+}
+
+// One step of a change to an entry.
+enum Step {
+    // Adds values to an attribute.
+    Add(values Attribute)
+    // Removes values, or the whole attribute when none are given.
+    Remove(values Attribute)
+    // Puts values in the place of all that are there.
+    Replace(values Attribute)
+}
+
+fn stepBytes(step Step) octets.Octets {
+    match step {
+        Add(values): stepOf(0, values)
+        Remove(values): stepOf(1, values)
+        Replace(values): stepOf(2, values)
+    }
+}
+
+fn stepOf(code u64, named Attribute) octets.Octets {
+    var out = wrappedNumber(10, code)
+    out.Add(attributeBytes(named))
+    wrapped(0x30, out)
+}
+
+fn attributeBytes(named Attribute) octets.Octets {
+    var values = octets.New()
+    named.Values.Each(fn(at usize, one octets.Octets) void capture(
+            &values
+        ) {
+            values.Add(wrapped(4, one))
+        })
+    var out = wrappedText(4, named.Name)
+    out.Add(wrapped(0x31, values))
+    wrapped(0x30, out)
+}
+
+// A change that is ready to be sent.
+@concurrent.Transferable()
+struct Change {
+    data octets.Octets
+}
+
+// Adds an entry.
+fn Adding(entry Entry) Change {
+    var list = octets.New()
+    entry.Attributes.Each(fn(at usize, one Attribute) void capture(&list) {
+        list.Add(attributeBytes(one))
+    })
+    var out = wrappedText(4, entry.Name)
+    out.Add(wrapped(0x30, list))
+    Change { data = wrapped(0x68, out) }
+}
+
+// Changes an entry. All steps are done or none.
+fn Changing(name String, steps [Step]) Change {
+    var list = octets.New()
+    for step in steps {
+        list.Add(stepBytes(step))
+    }
+    var out = wrappedText(4, name)
+    out.Add(wrapped(0x30, list))
+    Change { data = wrapped(0x66, out) }
+}
+
+// Deletes an entry, which must have none below it.
+fn Deleting(name String) Change {
+    Change { data = wrappedText(0x4A, name) }
+}
+
+// Gives an entry another name. `first` is the first part of it, such as
+// `uid=ann`, and `parent` the entry to move it below, or nothing to leave it
+// where it is.
+fn Renaming(name String, first String, parent String) Change {
+    var out = wrappedText(4, name)
+    out.Add(wrappedText(4, first))
+    out.Add(wrappedFlag(true))
+    if !text.IsEmpty(parent) {
+        out.Add(wrappedText(0x80, parent))
+    }
+    Change { data = wrapped(0x6C, out) }
+}
+
+// Sets the password of somebody, after RFC 3062, so that the server keeps it
+// in its own way.
+fn SettingPassword(name String, password String) Change {
+    var value = wrappedText(0x80, name)
+    value.Add(wrappedText(0x82, password))
+    var out = wrappedText(0x80, "1.3.6.1.4.1.4203.1.11.1")
+    out.Add(wrapped(0x81, wrapped(0x30, value)))
+    Change { data = wrapped(0x77, out) }
+}
+
+fn bindBytes(name String, password String) octets.Octets {
+    var out = wrappedNumber(2, 3)
+    out.Add(wrappedText(4, name))
+    out.Add(wrappedText(0x80, password))
+    wrapped(0x60, out)
+}
+
+fn upgradeBytes() octets.Octets {
+    wrapped(0x77, wrappedText(0x80, "1.3.6.1.4.1.1466.20037"))
+}
+
+fn compareBytes(name String, named String, value String) octets.Octets {
+    var pair = wrappedText(4, named)
+    pair.Add(wrappedText(4, value))
+    var out = wrappedText(4, name)
+    out.Add(wrapped(0x30, pair))
+    wrapped(0x6E, out)
+}
+
+fn enveloped(
+    id u64,
+    request octets.Octets,
+    controls octets.Octets
+) octets.Octets {
+    var out = wrappedNumber(2, id)
+    out.Add(request)
+    out.Add(controls)
+    wrapped(0x30, out)
+}

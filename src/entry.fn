@@ -1,0 +1,100 @@
+package ldap
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// One attribute with its values.
+@concurrent.Transferable()
+struct Attribute {
+    // Holds the name, such as `mail`.
+    Name String
+    // Holds the values. They are most often texts, but need not be.
+    Values vec.Vec<octets.Octets>
+
+    // Returns another one with the same contents.
+    fn Copy(self) Attribute {
+        Attribute {
+            Name = text.Copy(self.Name)
+            Values = copyValues(self.Values)
+        }
+    }
+}
+
+fn copyValues(values vec.Vec<octets.Octets>) vec.Vec<octets.Octets> {
+    var out = vec.New<octets.Octets>()
+    values.Each(fn(at usize, one octets.Octets) void capture(&out) {
+        out.Push(one.Copy())
+    })
+    out
+}
+
+// Makes an attribute with texts.
+fn NewAttribute(name String, values [String]) Attribute {
+    var out = Attribute {
+        Name = text.Copy(name)
+        Values = vec.New<octets.Octets>()
+    }
+    for value in values {
+        out.Values.Push(octets.FromText(value))
+    }
+    out
+}
+
+// One entry of a directory.
+@concurrent.Transferable()
+struct Entry {
+    // Holds the whole name, such as `uid=ann,ou=people,dc=example,dc=org`.
+    Name String
+    // Holds the attributes.
+    Attributes vec.Vec<Attribute>
+
+    // Returns the first value of an attribute, or nothing when there is none
+    // or it is no text. Capital letters in the name do not matter.
+    fn Get(self, name String) Option<String> {
+        const values = self.All(name)
+        const first = values.At(0, sameBytes) else {
+            return .None
+        }
+        const out = first.Text() else {
+            return .None
+        }
+        .Some(out)
+    }
+
+    // Returns all values of an attribute.
+    fn All(self, name String) vec.Vec<octets.Octets> {
+        const wanted = small(octets.FromText(name))
+        var out = vec.New<octets.Octets>()
+        self.Attributes.Each(fn(at usize, one Attribute) void capture(
+                &out,
+                wanted
+            ) {
+                if small(octets.FromText(one.Name)).Equal(wanted) {
+                    out = copyValues(one.Values)
+                }
+            })
+        out
+    }
+
+    // Returns another one with the same contents.
+    fn Copy(self) Entry {
+        Entry {
+            Name = text.Copy(self.Name)
+            Attributes = copyAttributes(self.Attributes)
+        }
+    }
+}
+
+fn copyAttributes(list vec.Vec<Attribute>) vec.Vec<Attribute> {
+    var out = vec.New<Attribute>()
+    list.Each(fn(at usize, one Attribute) void capture(&out) {
+        out.Push(one.Copy())
+    })
+    out
+}
+
+fn sameBytes(value octets.Octets) octets.Octets {
+    value.Copy()
+}

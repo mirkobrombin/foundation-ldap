@@ -1,0 +1,266 @@
+package ldap
+
+import fakeserver
+import octets
+import std.time
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn settings(port u64) Config {
+    var out = PlainAt("127.0.0.1")
+    out.Port = port
+    out.Timeout = time.Seconds(10)
+    out
+}
+
+fn result(tag u64, code u64, words String) octets.Octets {
+    var out = wrappedNumber(10, code)
+    out.Add(wrappedText(4, ""))
+    out.Add(wrappedText(4, words))
+    wrapped(tag, out)
+}
+
+fn message(id u64, body octets.Octets) octets.Octets {
+    enveloped(id, body, octets.New())
+}
+
+fn entryBytes(name String) octets.Octets {
+    const one = NewAttribute("mail", ["a@example.org", "b@example.org"])
+    var out = wrappedText(4, name)
+    out.Add(wrapped(0x30, attributeBytes(one)))
+    wrapped(0x64, out)
+}
+
+fn opened($config Config) own Session {
+    const opening = Open($config)
+    const tried = $opening.wait()
+    const session = tried else reason {
+        panic(Reason(reason))
+    }
+    session
+}
+
+fn failure($config Config) String {
+    const opening = Open($config)
+    const tried = $opening.wait()
+    match tried {
+        Ok(session): "none"
+        Err(reason): Reason(reason)
+    }
+}
+
+fn finished($done fakeserver.Server) void {
+    const fakeserver.Server { Host Port Done } = done
+    const missed = $Done.wait()
+    if missed != "" {
+        panic(missed)
+    }
+}
+
+fn codeIn(refusal Option<Refusal>) u64 {
+    match refusal {
+        Some(known): known.Code
+        None: 0
+    }
+}
+
+test "somebody logs in, or not" {
+    var good = fakeserver.NewScript()
+    good.Expect(message(1, bindBytes("cn=ann", "pw")))
+    good.Send(message(1, result(0x61, 0, "")))
+    good.Expect(message(2, wrapped(0x42, octets.New())))
+    const server = started($good)
+    var config = settings(server.Port)
+    config.User = "cn=ann"
+    config.Password = "pw"
+    const session = opened($config)
+    expect(!session.IsSecure())
+    const closing = session.Close()
+    $closing.wait()
+    finished($server)
+    var bad = fakeserver.NewScript()
+    bad.Expect(message(1, bindBytes("cn=ann", "no")))
+    bad.Send(message(1, result(0x61, 49, "")))
+    const second = started($bad)
+    var other = settings(second.Port)
+    other.User = "cn=ann"
+    other.Password = "no"
+    expect(failure($other) == "the name or the password is wrong")
+    finished($second)
+    var empty = settings(1)
+    empty.User = "cn=ann"
+    expect(failure($empty) == "there is a user without a password")
+}
+
+test "a server without TLS is refused" {
+    var script = fakeserver.NewScript()
+    script.Expect(message(1, upgradeBytes()))
+    script.Send(message(1, result(0x78, 2, "unsupported")))
+    const server = started($script)
+    var config = settings(server.Port)
+    config.Protection = .Upgrade
+    expect(failure($config) == "the server cannot protect the connection")
+    finished($server)
+    var sly = fakeserver.NewScript()
+    sly.Expect(message(1, upgradeBytes()))
+    var both = message(1, result(0x78, 0, ""))
+    both.Add(message(2, result(0x61, 0, "")))
+    sly.Send(both)
+    const second = started($sly)
+    var other = settings(second.Port)
+    other.Protection = .Upgrade
+    expect(failure($other) == "the server speaks something else")
+    finished($second)
+}
+
+test "a search comes in pages" {
+    var query = Below("dc=org", "(mail=*)")
+    query.Page = 2
+    query.Attributes.Push("mail")
+    const filter = readFilter("(mail=*)") else {
+        panic("no filter")
+    }
+    const request = writeQuery(query, filter)
+    const cookie = octets.FromText("next")
+    var script = fakeserver.NewScript()
+    script.Expect(enveloped(1, request, pageControl(2, octets.New())))
+    script.Send(message(1, entryBytes("cn=a")))
+    // An old answer and a hint to another server do not count.
+    script.Send(message(9, entryBytes("cn=old")))
+    script.Send(message(1, wrapped(0x73, wrappedText(4, "ldap://else"))))
+    script.Send(message(1, entryBytes("cn=b")))
+    script.Send(enveloped(1, result(0x65, 0, ""), pageControl(0, cookie)))
+    script.Expect(enveloped(2, request, pageControl(2, cookie)))
+    script.Send(message(2, entryBytes("cn=c")))
+    const last = pageControl(0, octets.New())
+    script.Send(enveloped(2, result(0x65, 0, ""), last))
+    const server = started($script)
+    const session = opened($settings(server.Port))
+    const searching = session.Search($query)
+    const searched = $searching.wait()
+    const found = searched else reason {
+        panic(Reason(reason))
+    }
+    expect(found.Entries.Len() == 3 && found.Refusal.IsNone())
+    const third = found.Entries.At(2, copyEntry) else {
+        panic("no entry")
+    }
+    const mail = third.Get("MAIL") else {
+        panic("no mail")
+    }
+    expect(third.Name == "cn=c" && mail == "a@example.org")
+    expect(third.All("mail").Len() == 2 && third.Get("cn").IsNone())
+    finished($server)
+}
+
+test "a limit that was asked for is no refusal" {
+    var query = Below("dc=org", "(mail=*)")
+    query.Page = 0
+    query.Most = 1
+    const filter = readFilter("(mail=*)") else {
+        panic("no filter")
+    }
+    var script = fakeserver.NewScript()
+    script.Expect(message(1, writeQuery(query, filter)))
+    script.Send(message(1, entryBytes("cn=a")))
+    script.Send(message(1, entryBytes("cn=b")))
+    script.Send(message(1, result(0x65, 4, "")))
+    const server = started($script)
+    const session = opened($settings(server.Port))
+    const searching = session.Search($query)
+    const searched = $searching.wait()
+    const found = searched else reason {
+        panic(Reason(reason))
+    }
+    expect(found.Entries.Len() == 1 && found.Refusal.IsNone())
+    finished($server)
+}
+
+fn copyEntry(entry Entry) Entry {
+    entry.Copy()
+}
+
+test "changes are told apart from refusals" {
+    var script = fakeserver.NewScript()
+    script.Expect(message(1, wrappedText(0x4A, "cn=a")))
+    script.Send(message(1, result(0x6B, 0, "")))
+    script.Expect(message(2, wrappedText(0x4A, "cn=a")))
+    script.Send(message(2, result(0x6B, 32, "")))
+    script.Expect(message(3, compareBytes("cn=b", "sn", "x")))
+    script.Send(message(3, result(0x6F, 6, "")))
+    script.Expect(message(4, compareBytes("cn=b", "sn", "y")))
+    script.Send(message(4, result(0x6F, 5, "")))
+    const server = started($script)
+    const session = opened($settings(server.Port))
+    const first = delete($session, 0)
+    const second = delete($first, 32)
+    const third = compared2($second, "x", true)
+    const fourth = compared2($third, "y", false)
+    discard fourth
+    finished($server)
+}
+
+fn delete($session own Session, code u64) own Session {
+    const changing = session.Do($Deleting("cn=a"))
+    const changed = $changing.wait()
+    const done = changed else reason {
+        panic(Reason(reason))
+    }
+    const Done { Session as next Refusal as refusal } = done
+    expect(codeIn(refusal) == code)
+    next
+}
+
+fn compared2(
+    $session own Session,
+    value String,
+    wanted bool
+) own Session {
+    const comparing = session.Compare("cn=b", "sn", value)
+    const tried = $comparing.wait()
+    const done = tried else reason {
+        panic(Reason(reason))
+    }
+    const Compared { Session as next IsSame Refusal as refusal } = done
+    expect(IsSame == wanted && refusal.IsNone())
+    next
+}
+
+fn broken(answer octets.Octets) String {
+    const query = Only("cn=a")
+    const filter = readFilter(query.Filter) else {
+        panic("no filter")
+    }
+    var script = fakeserver.NewScript()
+    script.Expect(message(1, writeQuery(query, filter)))
+    script.Send(answer)
+    const server = started($script)
+    const session = opened($settings(server.Port))
+    const searching = session.Search($query)
+    const searched = $searching.wait()
+    const out = match searched {
+        Ok(found): "none"
+        Err(reason): Reason(reason)
+    }
+    finished($server)
+    out
+}
+
+test "nonsense ends the session" {
+    const strange = "the server speaks something else"
+    expect(broken(octets.FromText("HTTP/1.1 400\r\n")) == strange)
+    var huge = octets.New()
+    huge.PushBig(0x3084FFFFFFFF, 6)
+    expect(broken(huge) == strange)
+    var open = octets.New()
+    open.PushBig(0x3080, 2)
+    expect(broken(open) == strange)
+    expect(broken(message(1, wrapped(0x65, octets.New()))) == strange)
+    const goodbye = broken(message(0, result(0x78, 52, "bye")))
+    expect(goodbye == Reason(.Network(reason = .Closed)))
+}

@@ -1,0 +1,208 @@
+package ldap
+
+import std.concurrent
+import std.text
+import std.time
+import stream
+import tls
+import vec
+
+// How the connection to the server is protected.
+enum Protection {
+    // TLS starts right away, most often on port 636.
+    Direct
+    // The connection starts in the clear and must change to TLS before
+    // anything else. A server that cannot is refused.
+    Upgrade
+    // There is no TLS. This is for servers on the same machine.
+    None
+}
+
+fn copyProtection(from Protection) Protection {
+    match from {
+        Direct: .Direct
+        Upgrade: .Upgrade
+        None: .None
+    }
+}
+
+fn isDirect(from Protection) bool {
+    match from {
+        Direct: true
+        _: false
+    }
+}
+
+fn isUpgrade(from Protection) bool {
+    match from {
+        Upgrade: true
+        _: false
+    }
+}
+
+// How to reach a server.
+@concurrent.Transferable()
+struct Config {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds the port.
+    Port u64
+    // Tells how the connection is protected.
+    Protection Protection
+    // Holds the settings of TLS.
+    Secure tls.Config
+    // Holds the whole name of who logs in, or nothing for nobody.
+    User String
+    // Holds the password. It must be there when there is a user.
+    Password String
+    // Holds how long each step may take.
+    Timeout time.Duration
+
+    // Returns the same settings once more.
+    fn Copy(self) Config {
+        Config {
+            Host = text.Copy(self.Host)
+            Port = self.Port
+            Protection = copyProtection(self.Protection)
+            Secure = self.Secure.Copy()
+            User = text.Copy(self.User)
+            Password = text.Copy(self.Password)
+            Timeout = self.Timeout
+        }
+    }
+}
+
+// Returns the settings for a server that changes to TLS, on port 389.
+fn At(host String) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = 389
+        Protection = .Upgrade
+        Secure = tls.To(host)
+        User = ""
+        Password = ""
+        Timeout = time.Seconds(30)
+    }
+}
+
+// Returns the settings for a server with TLS from the start, on port 636.
+fn SecureAt(host String) Config {
+    var out = At(host)
+    out.Port = 636
+    out.Protection = .Direct
+    out
+}
+
+// Returns the settings for a server without TLS, on port 389.
+fn PlainAt(host String) Config {
+    var out = At(host)
+    out.Protection = .None
+    out
+}
+
+// Why something did not work. The session is over then.
+enum Error {
+    // The connection failed.
+    Network(reason stream.Error)
+    // The server does not let the client in.
+    Login(refusal Refusal)
+    // The server cannot protect the connection.
+    Unprotected
+    // There is a user without a password. Servers let such ones in as nobody,
+    // which programs often take for a good login.
+    NoPassword
+    // The filter makes no sense.
+    BadFilter
+    // What came is not what a server of this kind says.
+    Protocol
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Network(reason): stream.Reason(reason)
+        Login(refusal): refusal.Reason()
+        Unprotected: "the server cannot protect the connection"
+        NoPassword: "there is a user without a password"
+        BadFilter: "the filter makes no sense"
+        Protocol: "the server speaks something else"
+    }
+}
+
+// What a search found, and the session to go on with.
+@concurrent.Transferable()
+struct Found {
+    // Holds the session for the next step.
+    Session own Session
+    // Holds the entries that came. There may be some although the server
+    // refused to send more.
+    Entries vec.Vec<Entry>
+    // Holds why the server refused, or nothing when all is well.
+    Refusal Option<Refusal>
+}
+
+// What became of a change, and the session to go on with.
+@concurrent.Transferable()
+struct Done {
+    // Holds the session for the next step.
+    Session own Session
+    // Holds why the server refused, or nothing when all is well.
+    Refusal Option<Refusal>
+}
+
+// What came of a comparison, and the session to go on with.
+@concurrent.Transferable()
+struct Compared {
+    // Holds the session for the next step.
+    Session own Session
+    // Tells whether the entry has the value.
+    IsSame bool
+    // Holds why the server refused, or nothing when all is well.
+    Refusal Option<Refusal>
+}
+
+// A connection to a server that has let the client in. Every step takes the
+// session and gives it back while the connection works.
+@concurrent.Transferable()
+struct Session {
+    line own stream.Stream
+    // Holds the number of the last message.
+    last u64
+
+    // Searches the directory.
+    fn Search($self, $query Query) Task<Result<own Found, Error>> {
+        spawn search($self, $query)
+    }
+
+    // Changes the directory.
+    fn Do($self, $change Change) Task<Result<own Done, Error>> {
+        spawn alter($self, $change)
+    }
+
+    // Asks whether an attribute of an entry has a value, which works for
+    // some that cannot be read.
+    fn Compare(
+        $self,
+        name String,
+        label String,
+        value String
+    ) Task<Result<own Compared, Error>> {
+        const data = compareBytes(name, label, value)
+        spawn compare($self, $data)
+    }
+
+    // Tells whether TLS protects the connection.
+    fn IsSecure(self) bool {
+        self.line.IsSecure()
+    }
+
+    // Says goodbye and ends the connection.
+    fn Close($self) Task<void> {
+        spawn leave($self)
+    }
+}
+
+// Connects to a server, protects the connection and logs in.
+fn Open($config Config) Task<Result<own Session, Error>> {
+    spawn open($config)
+}

@@ -1,0 +1,373 @@
+package ldap
+
+import octets
+import std.concurrent
+import std.text
+import stream
+import vec
+
+// An answer and the session that it came from.
+@concurrent.Transferable()
+struct heard {
+    session own Session
+    answer answer
+}
+
+// Sends a request with the next number.
+task tell(
+    $session own Session,
+    $request octets.Octets,
+    $controls octets.Octets
+) Result<own Session, Error> {
+    const Session { line last } = session
+    const id = last + 1
+    const data = enveloped(id, request, controls)
+    const writing = line.Write($data)
+    const written = $writing.wait()
+    const next = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    .Ok(own Session { line = next last = id })
+}
+
+// Counts the bytes of the length behind a tag.
+fn lengthSize(first u64) usize {
+    if first < 128 return 1
+    usize.From(first - 127)
+}
+
+// Waits for the next message about the last request.
+task hear($session own Session) Result<heard, Error> {
+    const Session { line last } = session
+    var current = line
+    while true {
+        const reading = spawn frame($current)
+        const read = $reading.wait()
+        const got = read else reason {
+            return .Err(reason)
+        }
+        const framed { line as next data } = got
+        const answer = readAnswer(data) else {
+            return .Err(.Protocol)
+        }
+        // With the number zero the server says that it ends the connection.
+        if answer.id == 0 return .Err(.Network(reason = .Closed))
+        if answer.id == last {
+            const session = own Session { line = next last = last }
+            return .Ok(heard { session = session answer = answer })
+        }
+        current = next
+    }
+    .Err(.Protocol)
+}
+
+@concurrent.Transferable()
+struct framed {
+    line own stream.Stream
+    data octets.Octets
+}
+
+// Reads one message, of 256 MiB at most.
+task frame($line own stream.Stream) Result<framed, Error> {
+    const starting = line.Need(2)
+    const started = $starting.wait()
+    const first = started else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const head = lengthSize(first.At(1))
+    // A length of 128 means one that is told at the end, which is not
+    // allowed here.
+    const isOdd = first.At(0) != 0x30 || first.At(1) == 128
+    if isOdd || head > 5 return .Err(.Protocol)
+    const sizing = first.Need(head + 1)
+    const sized = $sizing.wait()
+    const second = sized else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const size = wholeSize(second, head)
+    if size > 268435456 return .Err(.Protocol)
+    const filling = second.Need(size)
+    const filled = $filling.wait()
+    const third = filled else reason {
+        return .Err(.Network(reason = reason))
+    }
+    var current = third
+    const data = current.Take(size)
+    .Ok(framed { line = current data = data })
+}
+
+// Returns the size of a whole message with its head.
+fn wholeSize(line stream.Stream, head usize) usize {
+    if head == 1 return 2 + usize.From(line.At(1))
+    var size usize = 0
+    var at usize = 2
+    while at <= head {
+        size = size * 256 + usize.From(line.At(at))
+        at += 1
+    }
+    size + head + 1
+}
+
+// Sends a request and waits for its only answer.
+task ask(
+    $session own Session,
+    $request octets.Octets
+) Result<heard, Error> {
+    const telling = spawn tell($session, $request, $octets.New())
+    const told = $telling.wait()
+    const next = told else reason {
+        return .Err(reason)
+    }
+    const hearing = spawn hear($next)
+    const answer = $hearing.wait()
+    answer
+}
+
+// Holds a result and the session after it.
+@concurrent.Transferable()
+struct judged {
+    session own Session
+    result Refusal
+}
+
+// Sends a request whose answer is a result with a tag.
+task judge(
+    $session own Session,
+    $request octets.Octets,
+    tag u64
+) Result<judged, Error> {
+    const asking = spawn ask($session, $request)
+    const asked = $asking.wait()
+    const got = asked else reason {
+        return .Err(reason)
+    }
+    const heard { session as next answer } = got
+    if answer.tag != tag return .Err(.Protocol)
+    const result = readResult(answer.body) else {
+        return .Err(.Protocol)
+    }
+    .Ok(judged { session = next result = result })
+}
+
+task open($config Config) Result<own Session, Error> {
+    const hasUser = !text.IsEmpty(config.User)
+    if hasUser && text.IsEmpty(config.Password) return .Err(.NoPassword)
+    var target = stream.To(config.Host, config.Port)
+    target.Timeout = config.Timeout
+    if isDirect(config.Protection) {
+        target.Secure = .Some(config.Secure.Copy())
+    }
+    const dialing = stream.Dial($target)
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const fresh = own Session { line = line last = 0 }
+    const protecting = spawn protect($fresh, $config.Copy())
+    const protected = $protecting.wait()
+    const safe = protected else reason {
+        return .Err(reason)
+    }
+    if !hasUser return .Ok(safe)
+    const request = bindBytes(config.User, config.Password)
+    const judging = spawn judge($safe, $request, 0x61)
+    const said = $judging.wait()
+    const got = said else reason {
+        return .Err(reason)
+    }
+    const judged { session result } = got
+    if result.Code != 0 return .Err(.Login(refusal = result))
+    .Ok(session)
+}
+
+task protect(
+    $session own Session,
+    $config Config
+) Result<own Session, Error> {
+    if !isUpgrade(config.Protection) return .Ok(session)
+    const judging = spawn judge($session, $upgradeBytes(), 0x78)
+    const said = $judging.wait()
+    const got = said else reason {
+        return .Err(reason)
+    }
+    const judged { session as next result } = got
+    if result.Code != 0 return .Err(.Unprotected)
+    const Session { line last } = next
+    // Whatever came with the answer was not protected, so it is not for us.
+    if line.Len() > 0 return .Err(.Protocol)
+    const securing = line.SecureTo($config.Secure.Copy())
+    const secured = $securing.wait()
+    const safe = secured else reason {
+        return .Err(.Network(reason = reason))
+    }
+    .Ok(own Session { line = safe last = last })
+}
+
+fn refusalOf($result Refusal) Option<Refusal> {
+    if result.Code == 0 return .None
+    .Some(result)
+}
+
+task alter(
+    $session own Session,
+    $change Change
+) Result<own Done, Error> {
+    const Change { data } = change
+    const tag = data.At(0)
+    var wanted = tag + 1
+    // Deleting is the only one whose request has no parts.
+    if tag == 0x4A {
+        wanted = 0x6B
+    }
+    const judging = spawn judge($session, $data, wanted)
+    const said = $judging.wait()
+    const got = said else reason {
+        return .Err(reason)
+    }
+    const judged { session as next result } = got
+    const refusal = refusalOf($result)
+    .Ok(own Done { Session = next Refusal = refusal })
+}
+
+task compare(
+    $session own Session,
+    $data octets.Octets
+) Result<own Compared, Error> {
+    const judging = spawn judge($session, $data, 0x6F)
+    const said = $judging.wait()
+    const got = said else reason {
+        return .Err(reason)
+    }
+    const judged { session as next result } = got
+    const isSame = result.Code == 6
+    if isSame || result.Code == 5 {
+        return .Ok(own Compared {
+            Session = next
+            IsSame = isSame
+            Refusal = .None
+        })
+    }
+    .Ok(own Compared {
+        Session = next
+        IsSame = false
+        Refusal = .Some(result)
+    })
+}
+
+task leave($session own Session) void {
+    const telling = spawn tell(
+        $session,
+        $wrapped(0x42, octets.New()),
+        $octets.New()
+    )
+    const told = $telling.wait()
+    const next = told else {
+        return
+    }
+    const Session { line last } = next
+    const closing = line.Close()
+    $closing.wait()
+}
+
+// One page of a search.
+@concurrent.Transferable()
+struct page {
+    session own Session
+    entries vec.Vec<Entry>
+    result Refusal
+    cookie octets.Octets
+}
+
+task turn(
+    $session own Session,
+    $request octets.Octets,
+    $controls octets.Octets
+) Result<page, Error> {
+    const telling = spawn tell($session, $request, $controls)
+    const told = $telling.wait()
+    const next = told else reason {
+        return .Err(reason)
+    }
+    var current = next
+    var entries = vec.New<Entry>()
+    while true {
+        const hearing = spawn hear($current)
+        const listened = $hearing.wait()
+        const got = listened else reason {
+            return .Err(reason)
+        }
+        const heard { session as after answer } = got
+        if answer.tag == 0x65 {
+            const result = readResult(answer.body) else {
+                return .Err(.Protocol)
+            }
+            return .Ok(page {
+                session = after
+                entries = entries
+                result = result
+                cookie = answer.cookie.Copy()
+            })
+        }
+        if answer.tag == 0x64 {
+            const entry = readEntry(answer.body) else {
+                return .Err(.Protocol)
+            }
+            entries.Push($entry)
+        }
+        current = after
+    }
+    .Err(.Protocol)
+}
+
+task search(
+    $session own Session,
+    $query Query
+) Result<own Found, Error> {
+    const filter = readFilter(query.Filter) else {
+        return .Err(.BadFilter)
+    }
+    const request = writeQuery(query, filter)
+    var current = session
+    var entries = vec.New<Entry>()
+    var cookie = octets.New()
+    while true {
+        var controls = octets.New()
+        if query.Page > 0 {
+            controls = pageControl(query.Page, cookie)
+        }
+        const turning = spawn turn($current, $request.Copy(), $controls)
+        const turned = $turning.wait()
+        const got = turned else reason {
+            return .Err(reason)
+        }
+        const page { session as next entries as some result cookie as place } =
+            got
+        moveAll(&entries, some, query.Most)
+        const isFull = query.Most > 0 && u64.From(entries.Len()) >= query.Most
+        // This is the limit that was asked for.
+        const isMeant = isFull && result.Code == 4
+        if result.Code != 0 || place.IsEmpty() || isFull {
+            var refusal = refusalOf($result)
+            if isMeant {
+                refusal = .None
+            }
+            return .Ok(own Found {
+                Session = next
+                Entries = entries
+                Refusal = refusal
+            })
+        }
+        cookie = place
+        current = next
+    }
+    .Err(.Protocol)
+}
+
+// Adds entries, up to a number unless it is zero.
+fn moveAll(&into vec.Vec<Entry>, from vec.Vec<Entry>, most u64) void {
+    from.Each(fn(at usize, one Entry) void capture(&into, most) {
+        if most == 0 || u64.From(into.Len()) < most {
+            into.Push(one.Copy())
+        }
+    })
+}
